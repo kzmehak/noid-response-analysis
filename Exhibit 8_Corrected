@@ -1,0 +1,217 @@
+# OPENALEX H-INDEX PERCENTILE ANALYSIS — DR. MEHAK ZAHOOR KHAN
+# Fields: Tuberculosis and Microbiology
+# Five random samples of 10,000 per field | Target H-index: 11
+# 1. Packages and parameters
+packages <- c("httr2","dplyr","purrr","ggplot2","tibble")
+for(p in packages) {
+  if(!requireNamespace(p,quietly=TRUE)) install.packages(p)
+}
+invisible(lapply(packages,library,character.only=TRUE))
+api_key <- "USE API KEY HERE"
+target_h <- 11; sample_size <- 10000; per_page <- 200
+seeds <- c(12345,23456,34567,45678,56789)
+output_dir <- "OpenAlex_H_Index_Analysis"
+cache_dir <- file.path(output_dir,"cache")
+dir.create(cache_dir,recursive=TRUE,showWarnings=FALSE)
+`%||%` <- function(x,y) if(is.null(x)||length(x)==0) y else x
+
+# 2. OpenAlex API retrieval and error handling
+get_data <- function(req) {
+  req <- req |> req_url_query(api_key=api_key) |> req_timeout(90) |>
+    req_error(is_error=function(resp) FALSE)
+  for(attempt in 1:6) {
+    response <- tryCatch(req_perform(req),error=function(e) e)
+    if(inherits(response,"error")) {
+      if(attempt==6) stop(conditionMessage(response))
+      Sys.sleep(attempt*5); next
+    }
+    status <- resp_status(response)
+    if(status==200) return(resp_body_json(response,simplifyVector=FALSE))
+    if(status %in% c(400,401,403)) stop(resp_body_string(response))
+    if(status==429) {
+      retry <- suppressWarnings(as.numeric(resp_header(response,"Retry-After")))
+      if(length(retry)==0 || !is.finite(retry)) retry <- min(attempt*15,90)
+      Sys.sleep(max(1,retry)); next
+    }
+    if(status %in% c(500,502,503,504)) {Sys.sleep(attempt*10); next}
+    stop(resp_body_string(response))
+  }
+  stop("OpenAlex request failed.")
+}
+
+# 3. Define tuberculosis and microbiology populations
+topic_file <- file.path(cache_dir,"tuberculosis_topics.rds")
+if(file.exists(topic_file)) {
+  tb_topics <- readRDS(topic_file)
+} else {
+  dat <- get_data(request("https://api.openalex.org/topics") |>
+                    req_url_query(search="tuberculosis",`per-page`=100))
+  tb_topics <- map_dfr(dat$results,function(x) tibble(
+    Topic_ID=x$id %||% NA_character_,
+    Topic_Name=x$display_name %||% NA_character_,
+    Subfield=x$subfield$display_name %||% NA_character_,
+    Field=x$field$display_name %||% NA_character_,
+    Works_Count=as.numeric(x$works_count %||% NA_real_)))
+  saveRDS(tb_topics,topic_file)
+}
+selected_topics <- tb_topics |> filter(grepl(
+  "tuberculosis|tuberculous|mycobacterium tuberculosis",
+  Topic_Name,ignore.case=TRUE))
+if(nrow(selected_topics)==0) stop("No tuberculosis topics found.")
+topic_ids <- unique(sub("^https://openalex.org/","",selected_topics$Topic_ID))
+tb_filter <- paste0("topics.id:",paste(topic_ids,collapse="|"))
+
+subfield <- get_data(request("https://api.openalex.org/subfields/2404"))
+if(tolower(subfield$display_name)!="microbiology")
+  stop("Microbiology subfield could not be verified.")
+
+field_filters <- c(Tuberculosis=tb_filter,
+                   Microbiology="topics.subfield.id:2404")
+print(selected_topics)
+
+# 4. Random sampling and author-level bibliometric data extraction
+download_sample <- function(field,seed) {
+  cache_file <- file.path(cache_dir,paste0(field,"_Seed_",seed,
+                                           "_N",sample_size,".rds"))
+  if(file.exists(cache_file)) {
+    cat("Loading cached sample:",field,seed,"\n")
+    return(readRDS(cache_file))
+  }
+  all_authors <- list()
+  for(page_number in seq_len(ceiling(sample_size/per_page))) {
+    dat <- get_data(request("https://api.openalex.org/authors") |>
+                      req_url_query(filter=field_filters[[field]],sample=sample_size,
+                                    seed=seed,`per-page`=per_page,page=page_number,
+                                    select=paste("id,display_name,summary_stats,cited_by_count,",
+                                                 "works_count,last_known_institutions",sep="")))
+    if(length(dat$results)==0) break
+    all_authors <- c(all_authors,dat$results)
+    if(page_number%%10==0)
+      cat(field,"| Seed:",seed,"| Page:",page_number,"\n")
+    Sys.sleep(0.3)
+  }
+  authors <- map_dfr(all_authors,function(a) {
+    inst <- a$last_known_institutions %||% list()
+    institution <- country <- NA_character_
+    if(length(inst)>0) {
+      institution <- inst[[1]]$display_name %||% NA_character_
+      country <- inst[[1]]$country_code %||% NA_character_
+    }
+    tibble(Author_ID=a$id %||% NA_character_,
+           Researcher=a$display_name %||% NA_character_,
+           H_Index=as.numeric(a$summary_stats$h_index %||% NA_real_),
+           i10_Index=as.numeric(a$summary_stats$i10_index %||% NA_real_),
+           Lifetime_Citations=as.numeric(a$cited_by_count %||% NA_real_),
+           Lifetime_Publications=as.numeric(a$works_count %||% NA_real_),
+           Institution=institution,Country=country,
+           Field=field,Sample_Seed=seed)
+  }) |> filter(!is.na(Author_ID),!is.na(H_Index)) |>
+    distinct(Author_ID,.keep_all=TRUE)
+  if(nrow(authors)!=sample_size)
+    warning(field," | Seed ",seed,": Retrieved ",nrow(authors)," researchers.")
+  saveRDS(authors,cache_file)
+  return(authors)
+}
+
+# 5. Percentile calculations and graphical output
+results <- list()
+for(field in names(field_filters)) {
+  field_dir <- file.path(output_dir,field)
+  dir.create(field_dir,recursive=TRUE,showWarnings=FALSE)
+  for(i in seq_along(seeds)) {
+    seed <- seeds[i]
+    df <- download_sample(field,seed)
+    n_actual <- nrow(df)
+    if(n_actual==0) stop("Empty sample: ",field," | ",seed)
+    
+    # Empirical cumulative percentile calculation
+    percentile <- 100*mean(df$H_Index<=target_h)
+    h <- sort(unique(c(0,df$H_Index,target_h)))
+    plot_data <- data.frame(H_Index=h,Cumulative=vapply(h,
+                                                        function(x) 100*mean(df$H_Index<=x),numeric(1)))
+ 
+    # Graph formatting
+    p <- ggplot(plot_data,aes(H_Index,Cumulative)) +
+      geom_line(aes(color="Other researchers"),linewidth=1.1) +
+      annotate("segment",x=0,xend=target_h,
+               y=percentile,yend=percentile,
+               color="gray55",linetype="dashed",linewidth=0.5) +
+      annotate("segment",x=target_h,xend=target_h,
+               y=0,yend=percentile,
+               color="gray55",linetype="dashed",linewidth=0.5) +
+      geom_point(
+        data=data.frame(H_Index=target_h,Cumulative=percentile),
+        aes(color="Dr. Mehak Zahoor Khan"),size=4.5) +
+      annotate("label",x=target_h,y=percentile,
+               label=sprintf("H-index = %d\n%.2fth percentile",
+                             target_h,percentile),
+               color="#C62828",fill="white",fontface="bold",
+               hjust=-0.15,vjust=1.5,size=4) +
+      scale_color_manual(
+        values=c("Dr. Mehak Zahoor Khan"="#E63946",
+                 "Other researchers"="#1764AA"),
+        breaks=c("Dr. Mehak Zahoor Khan","Other researchers"),
+        labels=c("Dr. Mehak Zahoor Khan",
+                 paste(field,"researcher distribution"))) +
+      scale_y_continuous(
+        limits=c(0,100),breaks=seq(0,100,10),
+        expand=expansion(mult=c(0.02,0.05))) +
+      scale_x_continuous(
+        breaks=seq(0,max(h)+10,10),
+        expand=expansion(mult=c(0.02,0.03))) +
+      labs(
+        title=paste("H-Index Percentile —",field),
+        subtitle=paste0("Sample ",i," | ",
+                        format(n_actual,big.mark=","),
+                        " researchers | Seed: ",seed),
+        x="H-Index Score",
+        y="H-Index Percentile (%)",
+        color=NULL,
+        caption=paste("Source: OpenAlex | Analysis date:",Sys.Date())) +
+      theme_bw(base_size=13) +
+      theme(
+        legend.position="top",
+        legend.text=element_text(size=11),
+        plot.title=element_text(face="bold",size=15),
+        panel.grid.major=element_line(color="gray90",linewidth=0.4),
+        panel.grid.minor=element_blank(),
+        panel.border=element_rect(color="gray75"),
+        axis.title=element_text(face="bold"),
+        plot.caption=element_text(size=9,color="gray40"))
+    
+    # Save high-resolution PNG
+    ggsave(file.path(field_dir,
+                     paste0("Sample_",i,"_",field,"_H_Index.png")),
+           p,width=10,height=5.5,dpi=400,bg="white")
+    
+    # Store sample-level results
+    results[[length(results)+1]] <- tibble(
+      Field=field,Sample=i,Seed=seed,Researchers=n_actual,
+      Target_H_Index=target_h,
+      Percentile=round(percentile,2),
+      Percentage_Above_Target=round(100*mean(df$H_Index>target_h),2))
+    
+    cat(field,"| Sample:",i,"| Percentile:",round(percentile,2),"%\n")
+  }
+}
+
+# 6. Comparative summary statistics
+summary_table <- bind_rows(results)
+field_summary <- summary_table |> group_by(Field) |> summarise(
+  Samples=n(),
+  Total_Observations=sum(Researchers),
+  Mean_Percentile=round(mean(Percentile),2),
+  Median_Percentile=round(median(Percentile),2),
+  Minimum_Percentile=min(Percentile),
+  Maximum_Percentile=max(Percentile),
+  SD_Percentile=round(sd(Percentile),2),
+  .groups="drop")
+
+print(summary_table,width=Inf)
+print(field_summary,width=Inf)
+cat("Output folder:",normalizePath(output_dir),"\n")
+cat("Analysis complete.\n")
+
+# 7. Open output folder on Mac
+if(Sys.info()[["sysname"]]=="Darwin")
+  system2("open",shQuote(normalizePath(output_dir)))
