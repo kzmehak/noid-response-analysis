@@ -1,0 +1,643 @@
+############################################################
+# OPENALEX LIFETIME BIBLIOMETRIC ANALYSIS
+# Dr. Mehak Zahoor Khan
+# Fields: Tuberculosis and Microbiology
+# One random sample of 5,000 researchers per field
+# No publication date restrictions
+# Output: Four high-resolution PNG graphs
+############################################################
+
+# 1. PACKAGES AND SETTINGS
+
+packages <- c("httr2","dplyr","purrr","ggplot2","tibble","scales")
+
+for(p in packages) {
+  if(!requireNamespace(p,quietly=TRUE)) install.packages(p)
+}
+
+invisible(lapply(packages,library,character.only=TRUE))
+
+api_key <- "USE API KEY HERE"
+researcher <- "Dr. Mehak Zahoor Khan"
+researcher_ids <- c("A5025325764")
+
+sample_size <- 5000
+seed <- 12345
+per_page <- 200
+
+output_dir <- "USCIS_OpenAlex_Lifetime_Analysis"
+cache_dir <- file.path(output_dir,"cache")
+
+dir.create(cache_dir,recursive=TRUE,showWarnings=FALSE)
+
+analysis_date <- Sys.Date()
+
+`%||%` <- function(x,y) {
+  if(is.null(x)||length(x)==0) y else x
+}
+
+# 2. OPENALEX API HELPER
+
+get_openalex <- function(req) {
+  
+  req <- req |>
+    req_url_query(api_key=api_key) |>
+    req_timeout(120) |>
+    req_error(is_error=function(resp) FALSE)
+  
+  for(attempt in 1:10) {
+    
+    response <- tryCatch(req_perform(req),error=function(e) e)
+    
+    if(inherits(response,"error")) {
+      if(attempt==10) stop(conditionMessage(response))
+      Sys.sleep(min(10*attempt,120))
+      next
+    }
+    
+    status <- resp_status(response)
+    
+    if(status==200)
+      return(resp_body_json(response,simplifyVector=FALSE))
+    
+    if(status %in% c(400,401,403))
+      stop("OpenAlex HTTP ",status,": ",resp_body_string(response))
+    
+    if(status %in% c(429,500,502,503,504)) {
+      wait <- min(10*attempt,120)
+      message("HTTP ",status,". Retrying in ",wait," seconds.")
+      Sys.sleep(wait)
+      next
+    }
+    
+    stop(resp_body_string(response))
+  }
+  
+  stop("OpenAlex request failed.")
+}
+
+# 3. DEFINE TUBERCULOSIS AND MICROBIOLOGY POPULATIONS
+
+topic_file <- file.path(cache_dir,"tuberculosis_topics.rds")
+
+if(file.exists(topic_file)) {
+  
+  tb_topics <- readRDS(topic_file)
+  
+} else {
+  
+  dat <- get_openalex(
+    request("https://api.openalex.org/topics") |>
+      req_url_query(search="tuberculosis",`per-page`=100)
+  )
+  
+  tb_topics <- map_dfr(dat$results,function(x) tibble(
+    Topic_ID=x$id %||% NA_character_,
+    Topic_Name=x$display_name %||% NA_character_,
+    Subfield=x$subfield$display_name %||% NA_character_,
+    Field=x$field$display_name %||% NA_character_
+  ))
+  
+  saveRDS(tb_topics,topic_file)
+}
+
+selected_topics <- tb_topics |>
+  filter(grepl(
+    "tuberculosis|tuberculous|mycobacterium tuberculosis",
+    Topic_Name,ignore.case=TRUE
+  ))
+
+if(nrow(selected_topics)==0)
+  stop("No tuberculosis topics found.")
+
+topic_ids <- unique(sub(
+  "^https://openalex.org/","",selected_topics$Topic_ID
+))
+
+tb_filter <- paste0("topics.id:",paste(topic_ids,collapse="|"))
+
+subfield <- get_openalex(
+  request("https://api.openalex.org/subfields/2404")
+)
+
+if(tolower(subfield$display_name)!="microbiology")
+  stop("Microbiology subfield could not be verified.")
+
+field_filters <- c(
+  Tuberculosis=tb_filter,
+  Microbiology="topics.subfield.id:2404"
+)
+
+print(selected_topics)
+
+# 4. DOWNLOAD RANDOM AUTHOR SAMPLES
+
+download_authors <- function(field,seed) {
+  
+  cache_file <- file.path(
+    cache_dir,paste0("authors_",field,"_",seed,"_n",sample_size,".rds")
+  )
+  
+  if(file.exists(cache_file)) {
+    
+    authors <- readRDS(cache_file)
+    
+    if(nrow(authors)==sample_size &&
+       n_distinct(authors$author_id)==sample_size &&
+       !anyNA(authors$author_id)) {
+      
+      cat("Using cached sample:",field,"\n")
+      return(authors)
+    }
+  }
+  
+  # Reuse the exact author sample from the previous analysis,
+  # but NOT the date-restricted publication/citation metrics.
+  
+  previous_cache <- file.path(
+    "USCIS_OpenAlex_Graphs","cache",
+    paste0("authors_",field,"_",seed,"_n",sample_size,".rds")
+  )
+  
+  if(file.exists(previous_cache)) {
+    
+    authors <- readRDS(previous_cache)
+    
+    if(nrow(authors)==sample_size &&
+       "author_id" %in% names(authors) &&
+       n_distinct(authors$author_id)==sample_size &&
+       !anyNA(authors$author_id)) {
+      
+      saveRDS(authors,cache_file)
+      
+      cat("Reusing previous author sample:",field,"\n")
+      return(authors)
+    }
+  }
+  
+  cat("\nDownloading",sample_size,field,"researchers...\n")
+  
+  all_authors <- list()
+  pages <- ceiling(sample_size/per_page)
+  
+  for(page_number in seq_len(pages)) {
+    
+    dat <- get_openalex(
+      request("https://api.openalex.org/authors") |>
+        req_url_query(
+          filter=field_filters[[field]],
+          sample=sample_size,
+          seed=seed,
+          `per-page`=per_page,
+          page=page_number,
+          select="id,display_name"
+        )
+    )
+    
+    if(length(dat$results)==0) break
+    
+    all_authors <- c(all_authors,dat$results)
+    
+    cat(field,"| Page:",page_number,"/",pages,"\n")
+    
+    Sys.sleep(0.1)
+  }
+  
+  authors <- map_dfr(all_authors,function(a) tibble(
+    author_id=a$id %||% NA_character_,
+    author_name=a$display_name %||% NA_character_
+  )) |>
+    filter(!is.na(author_id)) |>
+    distinct(author_id,.keep_all=TRUE)
+  
+  if(nrow(authors)!=sample_size)
+    stop("Incomplete sample: ",field," | ",nrow(authors))
+  
+  saveRDS(authors,cache_file)
+  
+  authors
+}
+
+# 5. QUALIFYING LIFETIME JOURNAL ARTICLES
+# Same publication criteria for all researchers.
+# OpenAlex type "article", primary source type "journal".
+# No publication date restrictions.
+# Preprints excluded.
+
+fetch_qualifying_works <- function(id_filter) {
+  
+  works_filter <- paste(
+    paste0("authorships.author.id:",id_filter),
+    "type:article",sep=","
+  )
+  
+  cursor <- "*"
+  rows <- list()
+  
+  repeat {
+    
+    dat <- get_openalex(
+      request("https://api.openalex.org/works") |>
+        req_url_query(
+          filter=works_filter,
+          `per-page`=200,
+          cursor=cursor,
+          select=paste(
+            "id,display_name,publication_year,",
+            "cited_by_count,primary_location",sep=""
+          )
+        )
+    )
+    
+    if(length(dat$results)==0) break
+    
+    for(w in dat$results) {
+      
+      source_type <- w$primary_location$source$type %||% NA_character_
+      
+      if(!identical(source_type,"journal")) next
+      
+      rows[[length(rows)+1]] <- tibble(
+        work_id=w$id %||% NA_character_,
+        year=as.integer(w$publication_year %||% NA_integer_),
+        journal=w$primary_location$source$display_name %||% NA_character_,
+        citations=as.numeric(w$cited_by_count %||% 0),
+        title=w$display_name %||% NA_character_
+      )
+    }
+    
+    next_cursor <- dat$meta$next_cursor %||% NULL
+    
+    if(is.null(next_cursor)||identical(next_cursor,cursor)) break
+    
+    cursor <- next_cursor
+    
+    Sys.sleep(0.1)
+  }
+  
+  out <- bind_rows(rows)
+  
+  if(nrow(out)==0) {
+    
+    out <- tibble(
+      work_id=character(),
+      year=integer(),
+      journal=character(),
+      citations=numeric(),
+      title=character()
+    )
+  }
+  
+  distinct(out,work_id,.keep_all=TRUE)
+}
+
+# 6. LIFETIME AUTHOR METRICS AND CACHE
+
+get_author_metrics <- function(author_id) {
+  
+  short_id <- sub("^https://openalex.org/","",author_id)
+  
+  cache_file <- file.path(
+    cache_dir,paste0("lifetime_metrics_",short_id,".rds")
+  )
+  
+  if(file.exists(cache_file)) {
+    
+    cached <- readRDS(cache_file)
+    
+    if(nrow(cached)==1 &&
+       all(c("publications","citations") %in% names(cached)) &&
+       !anyNA(cached$publications) &&
+       !anyNA(cached$citations)) {
+      
+      return(tibble(
+        author_id=author_id,
+        publications=cached$publications,
+        citations=cached$citations
+      ))
+    }
+  }
+  
+  works <- fetch_qualifying_works(short_id)
+  
+  result <- tibble(
+    author_id=author_id,
+    publications=nrow(works),
+    citations=sum(works$citations),
+    retrieved=as.character(Sys.Date())
+  )
+  
+  saveRDS(result,cache_file)
+  
+  result
+}
+
+# 7. DR. KHAN'S LIFETIME PUBLICATIONS AND CITATIONS
+
+cat("\nRetrieving Dr. Khan's lifetime qualifying articles...\n")
+
+her_works <- fetch_qualifying_works(
+  paste(researcher_ids,collapse="|")
+) |>
+  arrange(year,journal)
+
+target_publications <- nrow(her_works)
+target_citations <- sum(her_works$citations)
+
+if(target_publications==0)
+  stop("No qualifying articles found. Verify author ID.")
+
+cat("\nDr. Mehak Zahoor Khan",
+    "\nLifetime qualifying journal articles:",target_publications,
+    "\nLifetime citations:",target_citations,"\n")
+
+print(her_works |> select(year,journal,citations,title),n=Inf)
+
+# 8. PERCENTILE AND GRAPH FUNCTIONS
+
+pct <- function(values,target) {
+  100*mean(values<=target)
+}
+
+fmt <- function(x) sprintf("%.2f%%",x)
+
+create_percentile_graph <- function(
+    values,active_values,target_value,field,
+    title,x_label,filename,n_active) {
+  
+  percentile_all <- pct(values,target_value)
+  percentile_active <- pct(active_values,target_value)
+  
+  x_values <- sort(unique(c(0,values,target_value)))
+  
+  curve_data <- tibble(
+    x=x_values,
+    y=vapply(x_values,function(z) pct(values,z),numeric(1))
+  )
+  
+  her_point <- tibble(
+    x=target_value,
+    y=percentile_all
+  )
+  
+  max_x <- max(values,target_value)
+  
+  breaks <- c(
+    0,1,2,5,10,20,50,100,200,500,
+    1000,2000,5000,10000,20000,50000,
+    100000,200000,500000,1000000
+  )
+  
+  breaks <- breaks[breaks<=max_x*1.05]
+  
+  # Simplified annotation box
+  
+  label_text <- paste0(
+    researcher,"\n",
+    "Equal to or more than ",fmt(percentile_all),
+    " of all ",comma(length(values))," researchers\n",
+    "and ",fmt(percentile_active),
+    " of the ",comma(n_active)," with at least one\n",
+    "qualifying journal article"
+  )
+  
+  label_x <- expm1(log1p(max_x)*0.57)
+  label_y <- 35
+  
+  p <- ggplot(curve_data,aes(x=x,y=y)) +
+    
+    geom_step(
+      aes(color="Researcher distribution"),
+      linewidth=1.1
+    ) +
+    
+    annotate(
+      "segment",
+      x=0,xend=target_value,
+      y=percentile_all,yend=percentile_all,
+      color="gray55",linetype="dashed",linewidth=0.5
+    ) +
+    
+    annotate(
+      "segment",
+      x=target_value,xend=target_value,
+      y=0,yend=percentile_all,
+      color="gray55",linetype="dashed",linewidth=0.5
+    ) +
+    
+    geom_point(
+      data=her_point,
+      aes(x=x,y=y,color="Dr. Mehak Zahoor Khan"),
+      inherit.aes=FALSE,size=4.5
+    ) +
+    
+    annotate(
+      "label",
+      x=label_x,y=label_y,
+      label=label_text,
+      hjust=0.5,
+      size=3.8,
+      color="#111111",
+      fill="white",
+      fontface="plain"
+    ) +
+    
+    scale_color_manual(
+      values=c(
+        "Researcher distribution"="#1764AA",
+        "Dr. Mehak Zahoor Khan"="#E63946"
+      ),
+      breaks=c(
+        "Dr. Mehak Zahoor Khan",
+        "Researcher distribution"
+      ),
+      labels=c(
+        "Dr. Mehak Zahoor Khan",
+        paste(field,"researcher distribution")
+      )
+    ) +
+    
+    scale_y_continuous(
+      limits=c(0,100),
+      breaks=seq(0,100,10),
+      labels=function(x) paste0(x,"%"),
+      expand=expansion(mult=c(0.02,0.05))
+    ) +
+    
+    scale_x_continuous(
+      trans="log1p",
+      breaks=breaks,
+      labels=scales::label_comma(accuracy=1),
+      expand=expansion(mult=c(0.02,0.05))
+    ) +
+    
+    labs(
+      title=paste0(title," — ",field),
+      subtitle=paste0(
+        "Random sample of ",comma(length(values)),
+        " researchers | Seed: ",seed
+      ),
+      x=paste0(x_label," (logarithmic scale)"),
+      y="Percentile Rank (%)",
+      color=NULL,
+      caption=paste0(
+        "Source: OpenAlex | Analysis date: ",analysis_date,
+        " | Publication window: Lifetime",
+        "\nQualifying articles: OpenAlex type 'article' ",
+        "with a journal as the primary source.",
+        "\nCitation counts reflect retrieval dates; ",
+        "previously cached lifetime records may be used."
+      )
+    ) +
+    
+    theme_bw(base_size=13) +
+    
+    theme(
+      legend.position="top",
+      legend.text=element_text(size=11),
+      plot.title=element_text(face="bold",size=16),
+      plot.subtitle=element_text(size=11,color="gray35"),
+      panel.grid.major=element_line(
+        color="gray90",linewidth=0.4
+      ),
+      panel.grid.minor=element_blank(),
+      panel.border=element_rect(color="gray75"),
+      axis.title=element_text(face="bold"),
+      plot.caption=element_text(
+        size=9,color="gray40",hjust=0
+      )
+    )
+  
+  field_dir <- file.path(output_dir,field)
+  
+  dir.create(field_dir,recursive=TRUE,showWarnings=FALSE)
+  
+  ggsave(
+    file.path(field_dir,paste0(filename,".png")),
+    plot=p,width=11,height=6.5,dpi=400,bg="white"
+  )
+  
+  print(p)
+  
+  invisible(p)
+}
+
+# 9. PROCESS BOTH RESEARCH FIELDS
+
+all_results <- list()
+
+for(field in names(field_filters)) {
+  
+  cat("\n========================================\n")
+  cat("PROCESSING:",toupper(field),"\n")
+  cat("LIFETIME BIBLIOMETRIC ANALYSIS\n")
+  cat("========================================\n")
+  
+  authors <- download_authors(field,seed)
+  
+  metrics <- vector("list",nrow(authors))
+  
+  for(j in seq_len(nrow(authors))) {
+    
+    metrics[[j]] <- get_author_metrics(authors$author_id[j])
+    
+    if(j%%100==0 || j==nrow(authors)) {
+      cat(field,"| Processed:",j,"/",nrow(authors),"\n")
+    }
+  }
+  
+  sample_data <- bind_rows(metrics)
+  
+  if(nrow(sample_data)!=sample_size ||
+     anyNA(sample_data$publications) ||
+     anyNA(sample_data$citations)) {
+    
+    stop("Incomplete sample: ",field)
+  }
+  
+  saveRDS(
+    sample_data,
+    file.path(cache_dir,paste0(
+      "complete_lifetime_sample_",field,"_",seed,
+      "_n",sample_size,".rds"
+    ))
+  )
+  
+  active <- sample_data |>
+    filter(publications>0)
+  
+  n_active <- nrow(active)
+  
+  if(n_active==0)
+    stop("No researchers with qualifying articles: ",field)
+  
+  cat("\nField:",field,
+      "\nTotal researchers:",nrow(sample_data),
+      "\nResearchers with at least one lifetime article:",n_active,"\n")
+  
+  # LIFETIME RESEARCH PRODUCTIVITY
+  
+  create_percentile_graph(
+    values=sample_data$publications,
+    active_values=active$publications,
+    target_value=target_publications,
+    field=field,
+    title="Lifetime Research Productivity",
+    x_label="Total qualifying journal articles",
+    filename="Lifetime_Research_Productivity",
+    n_active=n_active
+  )
+  
+  # LIFETIME CITATION IMPACT
+  
+  create_percentile_graph(
+    values=sample_data$citations,
+    active_values=active$citations,
+    target_value=target_citations,
+    field=field,
+    title="Lifetime Citation Impact",
+    x_label="Total citations to qualifying journal articles",
+    filename="Lifetime_Citation_Impact",
+    n_active=n_active
+  )
+  
+  # Store results for console display only
+  
+  all_results[[field]] <- tibble(
+    Field=field,
+    Measure=c("Lifetime Research Productivity",
+              "Lifetime Citation Impact"),
+    Dr_Khan=c(target_publications,target_citations),
+    Total_Researchers=nrow(sample_data),
+    Active_Researchers=n_active,
+    Percentile_All=round(c(
+      pct(sample_data$publications,target_publications),
+      pct(sample_data$citations,target_citations)
+    ),2),
+    Percentile_Active=round(c(
+      pct(active$publications,target_publications),
+      pct(active$citations,target_citations)
+    ),2),
+    Seed=seed
+  )
+}
+
+# 10. FINAL RESULTS — CONSOLE ONLY
+
+results_summary <- bind_rows(all_results)
+
+cat("\n========================================\n")
+cat("FINAL LIFETIME COMPARATIVE RESULTS\n")
+cat("========================================\n")
+
+print(results_summary,width=Inf)
+
+cat("\nDr. Khan's lifetime qualifying publications:",target_publications)
+cat("\nDr. Khan's lifetime citations:",target_citations)
+cat("\nOutput folder:",normalizePath(output_dir),"\n")
+cat("\nAnalysis complete.\n")
+
+# 11. OPEN OUTPUT FOLDER ON MAC
+
+if(Sys.info()[["sysname"]]=="Darwin")
+  system2("open",shQuote(normalizePath(output_dir)))
