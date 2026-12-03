@@ -8,7 +8,7 @@ library(ggplot2)
 library(tibble)
 library(scales)
 
-api_key <- Sys.getenv("USE API KEY HERE")
+api_key <- "USE API KEY HERE"
 researcher_id <- "A5025325764"
 researcher <- "Dr. Mehak Zahoor Khan"
 sample_size <- 1000
