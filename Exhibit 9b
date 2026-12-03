@@ -1,0 +1,265 @@
+# INTERNATIONAL CITATION REACH — COMPARATIVE ANALYSIS
+# Dr. Mehak Zahoor Khan | OpenAlex
+# 51 comparison researchers | Lifetime journal articles
+
+library(httr2)
+library(dplyr)
+library(purrr)
+library(ggplot2)
+library(tibble)
+
+api_key <- Sys.getenv("USE API KEY HERE")
+researcher_id <- "A5025325764"
+output_dir <- "USCIS_OpenAlex_International_Citation_Reach_Corrected"
+cache_dir <- file.path(output_dir,"cache")
+dir.create(cache_dir,recursive=TRUE,showWarnings=FALSE)
+
+# 1. Comparison cohort
+researchers <- tribble(
+  ~Researcher, ~Author_ID, ~Field,
+  "Agustina Llanos","A5062657294","Microbiology",  "Aimee Hollander","A5001084814","Microbiology",
+  "Akshaya Ravichandran","A5112276372","Microbiology",  "Allyson Shea","A5070824610","Microbiology",
+  "Anastasia Bendebury","A5064773102","Microbiology",  "Annette M. Golonka","A5043558362","Microbiology",
+  "Brittney Nguyen","A5075638540","Microbiology",  "Bryan Lenneman","A5088356571","Microbiology",
+  "Camilla T. Ambivero","A5089462975","Microbiology",  "Carine Nkemngong","A5047125505","Microbiology",
+  "Denis Wafula","A5014706005","Microbiology",  "Elizabeth MacDonald","A5002842116","Microbiology",
+  "Heidi Leonard","A5043512636","Microbiology",  "Indro Neil Ghosh","A5056425014","Microbiology",
+  "Jessica Malaty Rivera","A5038363475","Microbiology",  "Jill D. Henning","A5071550329","Microbiology",
+  "Lucas J. D'Souza","A5055119619","Microbiology",  "Margarita (Rita) Semis","A5027171871","Microbiology",
+  "Martina Aumayr","A5059300652","Microbiology",  "Mary Katherine Mills","A5020962462","Microbiology",
+  "Md Niamul Kabir","A5017996718","Microbiology",  "Michael J. Boucher","A5089405717","Microbiology",
+  "Patrick O'Mullan","A5081012007","Microbiology",  "Poulomi Nandy","A5060467281","Microbiology",
+  "Prashant Kumar Jaiswal","A5070331853","Microbiology",  "Preston P. Garcia","A5103597380","Microbiology",
+  "Rachel Yunck","A5029772643","Microbiology",  "Ravi Chawla","A5049306589","Microbiology",
+  "Rodolfo Salas-Auvert","A5042160500","Microbiology",  "Samantha C. Waterworth","A5021663408","Microbiology",
+  "Satish Adhikari","A5024006646","Microbiology",  "Scott Schaecher","A5035756886","Microbiology",
+  "Tamar Kokashvili","A5044743556","Microbiology",  "Thomas M. Bartlett","A5008556973","Microbiology",
+  "Alexandra M. Gehring","A5082337992","Tuberculosis",  "Alexis Jaramillo Cartagena","A5050726812","Tuberculosis",
+  "Amrita Singh","A5048428010","Tuberculosis",  "Angela Lau","A5038712056","Tuberculosis",
+  "Archana Wankhade (Archana Keche)","A5113841477","Tuberculosis",  "Ashley R. Wolf","A5039412031","Tuberculosis",
+  "Carolyn T. Chang","A5070750747","Tuberculosis",  "Claire V. Mulholland","A5051468623","Tuberculosis",
+  "Diego Vargas Blanco","A5069509326","Tuberculosis",  "Galina Kuzmicheva","A5044820256","Tuberculosis",
+  "Lindsey R. Burcham","A5030945542","Tuberculosis",  "Lisa-Marie Nisbett","A5013989493","Tuberculosis",
+  "Paul D Sonenthal, M.D.","A5035944504","Tuberculosis",  "Ramesh Rijal","A5001395960","Tuberculosis",
+  "Sadiya Parveen-Nesson","A5050750073","Tuberculosis",  "Sanjam S. Sawhney","A5064550465","Tuberculosis",
+  "Shannon Turvey","A5021138833","Tuberculosis"
+)
+stopifnot(nrow(researchers)==51,
+          n_distinct(researchers$Author_ID)==51,
+          !anyNA(researchers$Author_ID))
+
+# 2. OpenAlex API and cursor pagination
+query <- function(endpoint,...) {
+  request(paste0("https://api.openalex.org/",endpoint)) |>
+    req_url_query(api_key=api_key,...) |>
+    req_timeout(120) |>
+    req_retry(max_tries=5) |>
+    req_perform() |>
+    resp_body_json(simplifyVector=FALSE)
+}
+get_works <- function(filter,select) {
+  cursor <- "*"
+  works <- list()
+  repeat {
+    dat <- query("works",filter=filter,select=select,
+                 cursor=cursor,`per-page`=200)
+    if(length(dat$results)==0) break
+    works <- c(works,dat$results)
+    next_cursor <- dat$meta$next_cursor
+    if(is.null(next_cursor)) break
+    stopifnot(!identical(cursor,next_cursor))
+    cursor <- next_cursor
+  }
+  works
+}
+
+# 3. Identify lifetime journal articles
+
+get_articles <- function(id) {
+  file <- file.path(cache_dir,paste0("work_ids_",id,".rds"))
+  if(file.exists(file)) return(readRDS(file))
+  
+  works <- get_works(
+    paste0("authorships.author.id:",id,",type:article"),
+    "id,primary_location")
+  
+  journals <- Filter(function(w)
+    identical(w$primary_location$source$type,"journal"),works)
+  
+  ids <- unique(sub("^https://openalex.org/","",
+                    map_chr(journals,"id")))
+  saveRDS(ids,file)
+  ids
+}
+
+# 4. Normalize country codes
+
+normalize_countries <- function(x) {
+  x <- toupper(sub("^.*/","",trimws(as.character(x))))
+  unique(x[!is.na(x) & grepl("^[A-Z]{2}$",x)])
+}
+
+# 5. Extract unique citing countries/territories
+
+get_citing_countries <- function(id) {
+  file <- file.path(cache_dir,paste0("countries_v2_",id,".rds"))
+  
+  if(file.exists(file)) {
+    cached <- readRDS(file)
+    if(nrow(cached)==1 && !is.na(cached$n_countries))
+      return(cached)
+  }
+  
+  articles <- get_articles(id)
+  countries <- character()
+  
+  if(length(articles)>0) {
+    batches <- split(articles,ceiling(seq_along(articles)/50))
+    
+    for(batch in batches) {
+      filter <- paste0("cites:",paste(batch,collapse="|"))
+      dat <- query("works",filter=filter,
+                   group_by="authorships.countries",`per-page`=200)
+      
+      raw_codes <- map_chr(dat$group_by,"key",
+                           .default=NA_character_)
+      codes <- normalize_countries(raw_codes)
+      
+      if(any(grepl("/countries/",raw_codes),na.rm=TRUE) &&
+         length(codes)==0) stop("Country extraction failed:",id)
+      
+      countries <- c(countries,codes)
+      
+      # Retrieve individual citing works if grouping is truncated
+      if(length(dat$group_by)>=200) {
+        citing <- get_works(filter,"id,authorships")
+        for(w in citing)
+          for(a in w$authorships)
+            countries <- c(countries,
+                           normalize_countries(unlist(a$countries)))
+      }
+    }
+  }
+  
+  countries <- sort(unique(countries))
+  result <- tibble(author_id=id,
+                   n_countries=length(countries),
+                   countries=paste(countries,collapse=";"),
+                   retrieved=as.character(Sys.Date()))
+  saveRDS(result,file)
+  result
+}
+
+# 6. Verify Dr. Khan and process comparison cohort
+
+author <- query(paste0("authors/",researcher_id))
+stopifnot(tolower(trimws(author$display_name))=="mehak zahoor khan")
+
+target <- get_citing_countries(researcher_id)
+target_countries <- target$n_countries
+
+comparison <- map_dfr(seq_len(nrow(researchers)),function(i) {
+  id <- researchers$Author_ID[i]
+  author <- query(paste0("authors/",id))
+  result <- get_citing_countries(id)
+  
+  tibble(Researcher=researchers$Researcher[i],
+         Author_ID=id,
+         Field=researchers$Field[i],
+         OpenAlex_Name=author$display_name,
+         OpenAlex_Citations=author$cited_by_count,
+         Qualifying_Articles=length(get_articles(id)),
+         Citing_Countries=result$n_countries,
+         Country_Codes=result$countries)
+})
+
+stopifnot(nrow(comparison)==51,
+          !anyNA(comparison$Citing_Countries))
+
+# Flag unusually low country counts for verification
+
+print(filter(comparison,Citing_Countries<=1),n=Inf)
+
+# 7. Comparative statistics
+
+summarize_results <- function(data,field) {
+  x <- data$Citing_Countries
+  tibble(Field=field,
+         Sample_Size=length(x),
+         Dr_Khan_Countries=target_countries,
+         Median=median(x),
+         Mean=round(mean(x),2),
+         Maximum=max(x),
+         Below=sum(x<target_countries),
+         Equal=sum(x==target_countries),
+         Above=sum(x>target_countries),
+         Percentile=round(100*mean(x<=target_countries),2))
+}
+
+summary_table <- bind_rows(
+  summarize_results(filter(comparison,Field=="Microbiology"),
+                    "Microbiology"),
+  summarize_results(filter(comparison,Field=="Tuberculosis"),
+                    "Tuberculosis"),
+  summarize_results(comparison,"Combined")
+)
+
+print(comparison,n=Inf,width=Inf)
+print(summary_table,width=Inf)
+
+# 8. Combined comparative graph
+
+values <- comparison$Citing_Countries
+percentile <- 100*mean(values<=target_countries)
+
+plot_data <- comparison |>
+  select(Researcher,Field,Citing_Countries) |>
+  bind_rows(tibble(
+    Researcher="Dr. Mehak Zahoor Khan",
+    Field="Dr. Mehak Zahoor Khan",
+    Citing_Countries=target_countries))
+
+plot_data$Researcher <- factor(plot_data$Researcher,
+                               levels=plot_data$Researcher)
+
+p <- ggplot(plot_data,aes(Researcher,Citing_Countries,color=Field)) +
+  geom_hline(yintercept=target_countries,color="#E63946",
+             linetype="dashed",linewidth=0.7) +
+  geom_point(size=3.5) +
+  geom_point(data=filter(plot_data,Field=="Dr. Mehak Zahoor Khan"),
+             size=5) +
+  scale_color_manual(
+    values=c("Microbiology"="#1764AA",
+             "Tuberculosis"="#F28E2B",
+             "Dr. Mehak Zahoor Khan"="#E63946"),
+    breaks=c("Microbiology","Tuberculosis","Dr. Mehak Zahoor Khan"),
+    labels=c("Microbiology (n = 34)","Tuberculosis (n = 17)",
+             "Dr. Mehak Zahoor Khan")) +
+  scale_y_continuous(
+    limits=c(0,max(plot_data$Citing_Countries)*1.15),
+    breaks=scales::breaks_pretty(n=10)) +
+  labs(
+    title="International Citation Reach — Comparative Analysis",
+    subtitle="51 researchers | 34 Microbiology and 17 Tuberculosis",
+    x=NULL,y="Number of unique citing countries/territories",
+    color=NULL,
+    caption=paste0(
+      "Source: OpenAlex | Publication window: Lifetime",
+      "\nDr. Khan: ",target_countries," countries/territories",
+      " | Comparison median: ",median(values),
+      " | Empirical percentile: ",sprintf("%.2f%%",percentile))) +
+  theme_bw(base_size=13) +
+  theme(
+    plot.title=element_text(face="bold",size=17),
+    axis.text.x=element_text(angle=60,hjust=1,vjust=1,size=10),
+    axis.title.y=element_text(face="bold"),
+    legend.position="top",
+    panel.grid.minor=element_blank(),
+    panel.grid.major.x=element_blank(),
+    plot.caption=element_text(hjust=0,size=10))
+
+print(p)
+
+ggsave(file.path(output_dir,
+                 "International_Citation_Reach_Combined_N51.png"),
+       p,width=19,height=8,dpi=400,bg="white")
