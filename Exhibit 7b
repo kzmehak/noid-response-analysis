@@ -15,7 +15,7 @@ for(p in packages) {
 }
 invisible(lapply(packages,library,character.only=TRUE))
 
-api_key <- "POQwDaFdx4FJizHWJI6Lxd"
+api_key <- "USE API KEY HERE"
 researcher <- "Dr. Mehak Zahoor Khan"
 researcher_ids <- c("A5025325764")
 
